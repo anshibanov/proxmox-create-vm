@@ -6,8 +6,6 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 ###############################################################################
 # Общие настройки
-# Трассировка (set -x) включается ниже, после чтения .env: иначе CIPASSWORD
-# и остальные значения из .env попадают в stderr и логи.
 set -euo pipefail
 
 # Создаём временную директорию для безопасной работы с временными файлами
@@ -60,8 +58,6 @@ detect_storage() {
 
     # Получаем список storage, которые поддерживают content type 'images'
     while IFS= read -r line; do
-        # Заголовок уже отрезан tail, ошибки уходят в stderr; по префиксу имени
-        # не фильтруем, иначе пропадут storage с именами вроде "storage1"
         if [[ -z "$line" ]]; then
             continue
         fi
@@ -204,7 +200,6 @@ SUDOGROUP="sudo"
 SELINUX_RELABEL=0
 
 # Специфичные настройки для AlmaLinux/RHEL и совместимых
-# (образы RHEL называются rhel-*, поэтому одного "red" недостаточно)
 if [[ "$imagelower" == *"alma"* || "$imagelower" == *"red"* || "$imagelower" == *"rhel"* \
       || "$imagelower" == *"rocky"* || "$imagelower" == *"centos"* ]]; then
     PACKAGES="qemu-guest-agent,mc,avahi-tools"
@@ -226,8 +221,6 @@ VIRT_COMMANDS+=("--run-command" "systemctl enable qemu-guest-agent")
 ###############################################################################
 # 9. Создание пользователей и вставка SSH-ключей
 
-# Переменная цикла не USER: это экспортированная переменная окружения,
-# её значение унаследовали бы virt-customize и qm
 for username in "${USERS_ARRAY[@]}"; do
     # Создание пользователя
     VIRT_COMMANDS+=("--run-command" "useradd -m -d /home/${username} -s /bin/bash -G ${SUDOGROUP} ${username} || true")
@@ -292,9 +285,6 @@ EOF
         done
     fi
 
-    # replace идемпотентен. Сверять вывод "ip route show" с текстом маршрута нельзя:
-    # ip нормализует запись (10.0.0.5/32 печатается как 10.0.0.5), а grep ищет
-    # подстроку-регулярку, так что add либо падал бы каждую минуту, либо пропускался
     cat << 'EOF' >> "$ROUTES_SCRIPT"
 )
 
@@ -323,8 +313,7 @@ VIRT_COMMANDS+=("--run-command" "rm -f /var/lib/dbus/machine-id")
 VIRT_COMMANDS+=("--run-command" "rm -f /etc/ssh/ssh_host_*")
 
 # Гости с SELinux: созданные здесь файлы (passwd, authorized_keys, sudoers) нужно
-# перемаркировать, иначе sshd в enforcing-режиме их не прочитает. В guestfs-tools
-# 1.50+ это происходит само, там опция ничего не делает
+# перемаркировать, иначе sshd в enforcing-режиме их не прочитает
 if [ "$SELINUX_RELABEL" -eq 1 ]; then
     VIRT_COMMANDS+=("--selinux-relabel")
 fi
