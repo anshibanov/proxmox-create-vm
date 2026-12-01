@@ -43,10 +43,10 @@ echo "ssh-rsa AAAA... user@host" > username.pub
 
 4. Run the script:
 ```bash
-# For Debian 12
+# For Debian 13 (trixie)
 ./debian.sh
 
-# For Ubuntu 24.04
+# For Ubuntu 26.04 (resolute)
 ./ubuntu.sh
 
 # Or run manually with custom parameters
@@ -125,6 +125,9 @@ NTFY="https://ntfy.sh/your-private-topic"
 
 ### Storage not detected
 The script automatically detects storage that supports VM images. If detection fails, ensure your storage has `content images` in `/etc/pve/storage.cfg`.
+
+### "Refusing to destroy" error
+The script replaces the VM with the given ID only if it is a template or already has the same name as the template being built. Any other VM under that ID is left untouched: pick a free ID or remove the VM yourself.
 
 ### virt-customize fails
 Ensure libguestfs-tools is installed and the Proxmox host has enough memory for image manipulation.

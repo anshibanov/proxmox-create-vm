@@ -6,11 +6,14 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 ###############################################################################
 # Общие настройки
-set -euox pipefail
+# Трассировка (set -x) включается ниже, после чтения .env: иначе CIPASSWORD
+# и остальные значения из .env попадают в stderr и логи.
+set -euo pipefail
 
 # Создаём временную директорию для безопасной работы с временными файлами
-TMPDIR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR"' EXIT
+# (не TMPDIR: это имя читают дочерние процессы, например libguestfs)
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 ###############################################################################
 # 1. Чтение .env
@@ -43,6 +46,9 @@ if [ -z "$CIPASSWORD" ]; then
     exit 1
 fi
 
+# Секреты прочитаны и проверены, дальше команды можно трассировать
+set -x
+
 ###############################################################################
 # 2. Функция для определения подходящего storage
 
@@ -54,8 +60,9 @@ detect_storage() {
 
     # Получаем список storage, которые поддерживают content type 'images'
     while IFS= read -r line; do
-        # Пропускаем строки с ошибками и заголовок
-        if [[ "$line" =~ ^(Name|storage) ]] || [[ -z "$line" ]]; then
+        # Заголовок уже отрезан tail, ошибки уходят в stderr; по префиксу имени
+        # не фильтруем, иначе пропадут storage с именами вроде "storage1"
+        if [[ -z "$line" ]]; then
             continue
         fi
 
@@ -79,12 +86,18 @@ detect_storage() {
     # Парсим storage.cfg напрямую
     local current_storage=""
     local has_images=0
+    local is_disabled=0
+    # Заголовок секции — любая строка "<type>: <name>" без отступа. Список типов
+    # не перечисляем: иначе content незнакомого типа приписывается предыдущему storage
+    local header_re='^([a-z0-9]+):[[:space:]]+([^[:space:]]+)[[:space:]]*$'
+    local content_re='^[[:space:]]+content[[:space:]]+(.*[,[:space:]])?images([,[:space:]].*)?$'
+    local disable_re='^[[:space:]]+disable([[:space:]]+1)?[[:space:]]*$'
 
     while IFS= read -r line; do
         # Начало нового storage
-        if [[ "$line" =~ ^(dir|lvmthin|lvm|zfspool|nfs|cifs|rbd|cephfs|btrfs|iscsi):\ (.+)$ ]]; then
-            # Если предыдущий storage поддерживал images, возвращаем его
-            if [[ $has_images -eq 1 ]] && [[ -n "$current_storage" ]]; then
+        if [[ "$line" =~ $header_re ]]; then
+            # Если предыдущий storage поддерживал images и не отключён, возвращаем его
+            if [[ $has_images -eq 1 ]] && [[ $is_disabled -eq 0 ]] && [[ -n "$current_storage" ]]; then
                 echo "$current_storage:$storage_type"
                 return 0
             fi
@@ -92,16 +105,20 @@ detect_storage() {
             storage_type="${BASH_REMATCH[1]}"
             current_storage="${BASH_REMATCH[2]}"
             has_images=0
+            is_disabled=0
+            continue
         fi
 
-        # Проверяем content
-        if [[ "$line" =~ content.*images ]]; then
+        # Проверяем content и disable
+        if [[ "$line" =~ $content_re ]]; then
             has_images=1
+        elif [[ "$line" =~ $disable_re ]]; then
+            is_disabled=1
         fi
     done < /etc/pve/storage.cfg
 
     # Проверяем последний storage
-    if [[ $has_images -eq 1 ]] && [[ -n "$current_storage" ]]; then
+    if [[ $has_images -eq 1 ]] && [[ $is_disabled -eq 0 ]] && [[ -n "$current_storage" ]]; then
         echo "$current_storage:$storage_type"
         return 0
     fi
@@ -165,6 +182,10 @@ echo "Using storage: $STORAGE (type: $STORAGE_TYPE)" >&2
 ###############################################################################
 # 6. Загрузка образа
 
+# Остатки прерванной загрузки удаляем: по control-файлу aria2c докачивает старый
+# файл, а образ по ссылке latest/current за это время мог смениться
+rm -f "${TEMPIMAGE}" "${TEMPIMAGE}.aria2"
+
 aria2c --allow-overwrite=true \
        --auto-file-renaming=false \
        --summary-interval=360 \
@@ -180,11 +201,15 @@ imagelower=$(echo "$IMAGENAME" | tr '[:upper:]' '[:lower:]')
 # Дефолтные значения (Ubuntu/Debian)
 PACKAGES="qemu-guest-agent,mc,cron,avahi-daemon,htop"
 SUDOGROUP="sudo"
+SELINUX_RELABEL=0
 
-# Специфичные настройки для AlmaLinux/RHEL
-if [[ "$imagelower" == *"alma"* || "$imagelower" == *"red"* ]]; then
+# Специфичные настройки для AlmaLinux/RHEL и совместимых
+# (образы RHEL называются rhel-*, поэтому одного "red" недостаточно)
+if [[ "$imagelower" == *"alma"* || "$imagelower" == *"red"* || "$imagelower" == *"rhel"* \
+      || "$imagelower" == *"rocky"* || "$imagelower" == *"centos"* ]]; then
     PACKAGES="qemu-guest-agent,mc,avahi-tools"
     SUDOGROUP="wheel"
+    SELINUX_RELABEL=1
 fi
 
 ###############################################################################
@@ -201,30 +226,32 @@ VIRT_COMMANDS+=("--run-command" "systemctl enable qemu-guest-agent")
 ###############################################################################
 # 9. Создание пользователей и вставка SSH-ключей
 
-for USER in "${USERS_ARRAY[@]}"; do
+# Переменная цикла не USER: это экспортированная переменная окружения,
+# её значение унаследовали бы virt-customize и qm
+for username in "${USERS_ARRAY[@]}"; do
     # Создание пользователя
-    VIRT_COMMANDS+=("--run-command" "useradd -m -d /home/${USER} -s /bin/bash -G ${SUDOGROUP} ${USER} || true")
+    VIRT_COMMANDS+=("--run-command" "useradd -m -d /home/${username} -s /bin/bash -G ${SUDOGROUP} ${username} || true")
 
     # Создание директории .ssh
-    VIRT_COMMANDS+=("--run-command" "mkdir -p /home/${USER}/.ssh")
+    VIRT_COMMANDS+=("--run-command" "mkdir -p /home/${username}/.ssh")
 
     # Проверяем наличие публичного ключа
-    if [ -f "${SCRIPT_DIR}/${USER}.pub" ]; then
-        VIRT_COMMANDS+=("--ssh-inject" "${USER}:file:${SCRIPT_DIR}/${USER}.pub")
-    elif [ -f "${USER}.pub" ]; then
-        VIRT_COMMANDS+=("--ssh-inject" "${USER}:file:${USER}.pub")
+    if [ -f "${SCRIPT_DIR}/${username}.pub" ]; then
+        VIRT_COMMANDS+=("--ssh-inject" "${username}:file:${SCRIPT_DIR}/${username}.pub")
+    elif [ -f "${username}.pub" ]; then
+        VIRT_COMMANDS+=("--ssh-inject" "${username}:file:${username}.pub")
     else
-        echo "Warning: SSH key file '${USER}.pub' not found, user '${USER}' will have no SSH access" >&2
+        echo "Warning: SSH key file '${username}.pub' not found, user '${username}' will have no SSH access" >&2
     fi
 
     # Установка правильных прав
-    VIRT_COMMANDS+=("--run-command" "chown -R ${USER}:${USER} /home/${USER}")
+    VIRT_COMMANDS+=("--run-command" "chown -R ${username}:${username} /home/${username}")
 done
 
 ###############################################################################
 # 10. Настройка sudo без пароля
 
-SUDOERS_FILE="${TMPDIR}/sudoers-nopasswd"
+SUDOERS_FILE="${WORK_DIR}/sudoers-nopasswd"
 echo "%${SUDOGROUP} ALL=(ALL) NOPASSWD:ALL" > "$SUDOERS_FILE"
 chmod 440 "$SUDOERS_FILE"
 
@@ -244,7 +271,7 @@ VIRT_COMMANDS+=("--run-command" 'sed -i "s/#PermitRootLogin prohibit-password/Pe
 if [ -n "${ROUTES:-}" ]; then
     echo "Configuring static routes via cron job" >&2
 
-    ROUTES_SCRIPT="${TMPDIR}/ensure_routes.sh"
+    ROUTES_SCRIPT="${WORK_DIR}/ensure_routes.sh"
     cat << 'EOF' > "$ROUTES_SCRIPT"
 #!/bin/bash
 declare -a ROUTES=(
@@ -265,13 +292,14 @@ EOF
         done
     fi
 
+    # replace идемпотентен. Сверять вывод "ip route show" с текстом маршрута нельзя:
+    # ip нормализует запись (10.0.0.5/32 печатается как 10.0.0.5), а grep ищет
+    # подстроку-регулярку, так что add либо падал бы каждую минуту, либо пропускался
     cat << 'EOF' >> "$ROUTES_SCRIPT"
 )
 
 for route in "${ROUTES[@]}"; do
-  if ! ip route show | grep -q "$route"; then
-    ip route add $route
-  fi
+  ip route replace $route
 done
 EOF
 
@@ -280,7 +308,7 @@ EOF
     VIRT_COMMANDS+=("--copy-in" "${ROUTES_SCRIPT}:/usr/local/bin/")
     VIRT_COMMANDS+=("--run-command" "chown root:root /usr/local/bin/ensure_routes.sh && chmod 755 /usr/local/bin/ensure_routes.sh")
 
-    CRON_FILE="${TMPDIR}/ensure-routes"
+    CRON_FILE="${WORK_DIR}/ensure-routes"
     echo "* * * * * root /usr/local/bin/ensure_routes.sh" > "$CRON_FILE"
 
     VIRT_COMMANDS+=("--copy-in" "${CRON_FILE}:/etc/cron.d/")
@@ -294,6 +322,13 @@ VIRT_COMMANDS+=("--run-command" "truncate -s 0 /etc/machine-id")
 VIRT_COMMANDS+=("--run-command" "rm -f /var/lib/dbus/machine-id")
 VIRT_COMMANDS+=("--run-command" "rm -f /etc/ssh/ssh_host_*")
 
+# Гости с SELinux: созданные здесь файлы (passwd, authorized_keys, sudoers) нужно
+# перемаркировать, иначе sshd в enforcing-режиме их не прочитает. В guestfs-tools
+# 1.50+ это происходит само, там опция ничего не делает
+if [ "$SELINUX_RELABEL" -eq 1 ]; then
+    VIRT_COMMANDS+=("--selinux-relabel")
+fi
+
 ###############################################################################
 # 14. Выполняем все команды virt-customize за один раз (оптимизация)
 
@@ -302,6 +337,16 @@ virt-customize -a "${TEMPIMAGE}" "${VIRT_COMMANDS[@]}"
 
 ###############################################################################
 # 15. Удаляем старую VM в Proxmox (если была)
+
+# Удаляем только то, что похоже на наш прежний шаблон: либо это шаблон, либо VM
+# с тем же именем (остаток упавшего запуска). Чужую VM с таким ID не трогаем
+if EXISTING_CONF=$(qm config "${VMID}" 2>/dev/null); then
+    EXISTING_NAME=$(awk -F': ' '$1 == "name" && !found {print $2; found=1}' <<< "$EXISTING_CONF")
+    if ! grep -q '^template: 1$' <<< "$EXISTING_CONF" && [ "$EXISTING_NAME" != "$VMNAME" ]; then
+        echo "Error: VM ${VMID} ('${EXISTING_NAME}') exists, is not a template and is not named '${VMNAME}'. Refusing to destroy it." >&2
+        exit 1
+    fi
+fi
 
 qm destroy "${VMID}" --destroy-unreferenced-disks 1 --purge 1 || true
 
@@ -316,40 +361,36 @@ qm set   "${VMID}" --cpu host
 qm importdisk "${VMID}" "${TEMPIMAGE}" "${STORAGE}"
 
 # Привязываем диск к SCSI
-# Формат зависит от типа storage
-case "$STORAGE_TYPE" in
-    dir)
-        # Для Directory storage: storage:VMID/vm-VMID-disk-0.raw
-        qm set "${VMID}" \
-            --scsihw virtio-scsi-single \
-            --scsi0 "${STORAGE}:${VMID}/vm-${VMID}-disk-0.raw"
-        ;;
-    lvmthin|lvm)
-        # Для LVM/LVMthin storage: storage:vm-VMID-disk-0
-        qm set "${VMID}" \
-            --scsihw virtio-scsi-single \
-            --scsi0 "${STORAGE}:vm-${VMID}-disk-0"
-        ;;
-    zfspool)
-        # Для ZFS storage: storage:vm-VMID-disk-0
-        qm set "${VMID}" \
-            --scsihw virtio-scsi-single \
-            --scsi0 "${STORAGE}:vm-${VMID}-disk-0"
-        ;;
-    *)
-        # Универсальный вариант - пытаемся определить автоматически
-        echo "Unknown storage type: $STORAGE_TYPE. Attempting automatic detection..." >&2
-        qm set "${VMID}" \
-            --scsihw virtio-scsi-single \
-            --scsi0 "${STORAGE}:vm-${VMID}-disk-0"
-        ;;
-esac
+# importdisk оставляет диск в конфиге как unusedN, имя тома берём оттуда: оно
+# зависит от типа storage и формата по умолчанию, и номер диска не всегда 0
+DISK_VOLUME=$(qm config "${VMID}" | awk '$1 ~ /^unused[0-9]+:$/ && !found {print $2; found=1}')
+
+if [ -z "$DISK_VOLUME" ]; then
+    # В конфиге диска нет, угадываем имя по типу storage
+    case "$STORAGE_TYPE" in
+        dir|nfs|cifs|glusterfs|btrfs)
+            # Файловые storage: storage:VMID/vm-VMID-disk-0.raw
+            DISK_VOLUME="${STORAGE}:${VMID}/vm-${VMID}-disk-0.raw"
+            ;;
+        *)
+            # LVM/LVMthin, ZFS и прочие блочные: storage:vm-VMID-disk-0
+            DISK_VOLUME="${STORAGE}:vm-${VMID}-disk-0"
+            ;;
+    esac
+    echo "Warning: imported disk not found in VM config, guessing ${DISK_VOLUME} (storage type: ${STORAGE_TYPE})" >&2
+fi
+
+qm set "${VMID}" \
+    --scsihw virtio-scsi-single \
+    --scsi0 "${DISK_VOLUME}"
 
 qm set "${VMID}" --ide2 "${STORAGE}:cloudinit"
 qm set "${VMID}" --boot c --bootdisk scsi0
 
-# Cloud-Init опции
+# Cloud-Init опции (на время команды с паролем трассировку отключаем)
+{ set +x; } 2>/dev/null
 qm set "${VMID}" --ciuser="${CIUSER}" --cipassword="${CIPASSWORD}"
+set -x
 qm set "${VMID}" --ipconfig0 ip=dhcp
 qm set "${VMID}" --agent 1
 qm set "${VMID}" --serial0 socket --vga std

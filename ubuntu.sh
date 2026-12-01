@@ -3,16 +3,29 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Notification settings (optional)
+# Notification settings (optional): the environment wins, otherwise NTFY comes
+# from the same .env that proxmox-cloudinit.sh reads
 NTFY="${NTFY:-}"
+if [ -z "$NTFY" ]; then
+    for ENV_FILE in "${SCRIPT_DIR}/.env" "./.env"; do
+        if [ -f "$ENV_FILE" ]; then
+            # Sourced in a subshell so the rest of .env (passwords) stays out of this shell
+            # shellcheck disable=SC1090
+            NTFY=$(source "$ENV_FILE" >/dev/null 2>&1; printf '%s' "${NTFY:-}")
+            break
+        fi
+    done
+fi
 
-# Execute the cloudinit script and capture the exit code
+# Execute the cloudinit script and capture the exit code.
+# `|| EXIT_CODE=$?` keeps `set -e` from ending this script before the failure
+# notification is sent.
+EXIT_CODE=0
 "${SCRIPT_DIR}/proxmox-cloudinit.sh" \
     resolute-server-cloudimg-amd64.img \
     https://cloud-images.ubuntu.com/resolute/current \
     ubuntu-2604-cloudinit-template \
-    9001
-EXIT_CODE=$?
+    9001 || EXIT_CODE=$?
 
 # Send notification if NTFY is configured
 if [ -n "$NTFY" ]; then
